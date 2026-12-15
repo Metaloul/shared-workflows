@@ -23,7 +23,7 @@ jobs:
       (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude') && !contains(github.event.comment.body, 'claude-autopilot')) ||
       (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude') && !contains(github.event.review.body, 'claude-autopilot')) ||
       (github.event_name == 'issues' && github.event.action == 'opened' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude'))))
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'vps' && github.event.repository.visibility != 'public' && fromJSON('["self-hosted","vps"]') || 'ubuntu-latest' }}
     timeout-minutes: 90
     concurrency:
       group: claude-${{ github.repository }}-${{ github.event.issue.number || github.event.pull_request.number }}
@@ -63,7 +63,7 @@ jobs:
       !contains(github.event.issue.body, 'claude-autopilot') &&
       !contains(join(github.event.issue.labels.*.name, ','), 'autopilot:skip') &&
       !contains(join(github.event.issue.labels.*.name, ','), 'security-report')
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'vps' && github.event.repository.visibility != 'public' && fromJSON('["self-hosted","vps"]') || 'ubuntu-latest' }}
     timeout-minutes: 120
     concurrency:
       group: claude-${{ github.repository }}-${{ github.event.issue.number }}
@@ -110,7 +110,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) ||
        github.event.pull_request.user.login == 'dependabot[bot]' || github.event.pull_request.user.login == 'renovate[bot]')
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'vps' && github.event.repository.visibility != 'public' && fromJSON('["self-hosted","vps"]') || 'ubuntu-latest' }}
     timeout-minutes: 45
     concurrency:
       group: claude-review-${{ github.repository }}-${{ github.event.pull_request.number }}
@@ -154,7 +154,7 @@ jobs:
       startsWith(github.event.pull_request.head.ref, 'claude/') &&
       github.event.sender.type != 'Bot' && github.event.review.author_association == 'OWNER' &&
       !contains(github.event.review.body, '@claude')
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'vps' && github.event.repository.visibility != 'public' && fromJSON('["self-hosted","vps"]') || 'ubuntu-latest' }}
     timeout-minutes: 90
     concurrency:
       group: claude-${{ github.repository }}-${{ github.event.pull_request.number }}

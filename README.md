@@ -67,3 +67,9 @@ jobs:
 
 Ce dépôt est privé : il doit rester accessible aux workflows des autres dépôts du compte
 (Settings → Actions → General → Access : « Accessible from repositories owned by the user »).
+
+## Runner
+
+Les jobs tournent sur le runner du VPS (runners éphémères, un conteneur par job, dispatcher `~/core/gha-runner`)
+quand le dépôt est privé et que sa variable Actions `CI_RUNNER` vaut `vps` ; sinon sur `ubuntu-latest`.
+Scorecard reste sur `ubuntu-latest` (action Docker). Pour revenir aux runners GitHub : supprimer la variable.

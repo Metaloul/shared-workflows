@@ -22,7 +22,7 @@ permissions:
 jobs:
   scan:
     name: Scanners
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'vps' && github.event.repository.visibility != 'public' && fromJSON('["self-hosted","vps"]') || 'ubuntu-latest' }}
     outputs:
       total: ${{ steps.report.outputs.total }}
       errors: ${{ steps.report.outputs.errors }}
@@ -61,6 +61,10 @@ jobs:
           # renovate: datasource=pypi depName=semgrep
           SEMGREP=1.189.0
 
+          if trivy --version 2>/dev/null | grep -q "Version: $TRIVY" && grep -q "$GRYPE" <(grype version 2>/dev/null) && grep -q "$SYFT" <(syft version 2>/dev/null) \
+             && [ "$(gitleaks version 2>/dev/null)" = "$GITLEAKS" ] && grep -q "$OSV" <(osv-scanner --version 2>/dev/null) && [ "$(semgrep --version 2>/dev/null)" = "$SEMGREP" ]; then
+            echo "Scanners déjà installés aux bonnes versions (runner VPS)"
+          else
           BIN="${RUNNER_TEMP:-/tmp}/scanners/bin"
           WORK="${RUNNER_TEMP:-/tmp}/scanners/dl"
           mkdir -p "$BIN" "$WORK"
@@ -91,6 +95,7 @@ jobs:
 
           echo "$BIN" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
           mkdir -p "$OUT"
 
       - name: SBOM (Syft, CycloneDX)
@@ -259,7 +264,7 @@ jobs:
     if: >-
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       needs.scan.outputs.total != '0' && needs.scan.outputs.total != ''
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER == 'vps' && github.event.repository.visibility != 'public' && fromJSON('["self-hosted","vps"]') || 'ubuntu-latest' }}
     timeout-minutes: 120
     permissions:
       contents: write
