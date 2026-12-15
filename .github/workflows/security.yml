@@ -1,0 +1,276 @@
+# Workflow de sécurité partagé, appelé par chaque dépôt (voir README.md).
+# Lance OSV-Scanner, Syft + Grype, Trivy, Semgrep CE, gitleaks et OpenSSF Scorecard.
+# Les dépôts privés n'ont pas d'onglet « Code scanning » sans GitHub Advanced Security : les résultats vont
+# dans le résumé du job, dans les artefacts (SARIF + SBOM) et, hors PR, dans une issue « Rapport de sécurité »
+# tenue à jour. Sur un dépôt public, les SARIF sont aussi envoyés dans l'onglet Security.
+name: security-scan
+
+on:
+  workflow_call:
+    inputs:
+      fail-on-secrets:
+        description: "Faire échouer une PR quand gitleaks trouve un secret dans ses commits"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scanners
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+      security-events: write
+      actions: read
+    env:
+      OUT: ${{ github.workspace }}/../security-results
+      SEMGREP_SEND_METRICS: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Installer les scanners (versions épinglées, sommes vérifiées)
+        run: |
+          # Installe les scanners à des versions épinglées, en vérifiant les sommes SHA-256 publiées avec chaque version.
+          # Les versions sont tenues à jour par Renovate (commentaires « renovate: » ci-dessous).
+          set -euo pipefail
+
+          # renovate: datasource=github-releases depName=aquasecurity/trivy
+          TRIVY=0.77.0
+          # renovate: datasource=github-releases depName=anchore/grype
+          GRYPE=0.122.1
+          # renovate: datasource=github-releases depName=anchore/syft
+          SYFT=1.57.2
+          # renovate: datasource=github-releases depName=gitleaks/gitleaks
+          GITLEAKS=8.30.1
+          # renovate: datasource=github-releases depName=google/osv-scanner
+          OSV=2.7.1
+          # renovate: datasource=pypi depName=semgrep
+          SEMGREP=1.189.0
+
+          BIN="${RUNNER_TEMP:-/tmp}/scanners/bin"
+          WORK="${RUNNER_TEMP:-/tmp}/scanners/dl"
+          mkdir -p "$BIN" "$WORK"
+          cd "$WORK"
+
+          fetch() { # repo tag asset checksums-file
+            curl -fsSLO "https://github.com/$1/releases/download/$2/$3"
+            curl -fsSL -o "sums-$3.txt" "https://github.com/$1/releases/download/$2/$4"
+            grep -E "[[:space:]]\*?$3$" "sums-$3.txt" | sha256sum -c -
+          }
+
+          fetch aquasecurity/trivy "v$TRIVY" "trivy_${TRIVY}_Linux-64bit.tar.gz" "trivy_${TRIVY}_checksums.txt"
+          tar -xzf "trivy_${TRIVY}_Linux-64bit.tar.gz" -C "$BIN" trivy
+
+          fetch anchore/grype "v$GRYPE" "grype_${GRYPE}_linux_amd64.tar.gz" "grype_${GRYPE}_checksums.txt"
+          tar -xzf "grype_${GRYPE}_linux_amd64.tar.gz" -C "$BIN" grype
+
+          fetch anchore/syft "v$SYFT" "syft_${SYFT}_linux_amd64.tar.gz" "syft_${SYFT}_checksums.txt"
+          tar -xzf "syft_${SYFT}_linux_amd64.tar.gz" -C "$BIN" syft
+
+          fetch gitleaks/gitleaks "v$GITLEAKS" "gitleaks_${GITLEAKS}_linux_x64.tar.gz" "gitleaks_${GITLEAKS}_checksums.txt"
+          tar -xzf "gitleaks_${GITLEAKS}_linux_x64.tar.gz" -C "$BIN" gitleaks
+
+          fetch google/osv-scanner "v$OSV" "osv-scanner_linux_amd64" "osv-scanner_SHA256SUMS"
+          install -m 755 osv-scanner_linux_amd64 "$BIN/osv-scanner"
+
+          pipx install --quiet "semgrep==$SEMGREP"
+
+          echo "$BIN" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          mkdir -p "$OUT"
+
+      - name: SBOM (Syft, CycloneDX)
+        run: syft dir:. --exclude './.git/**' -o cyclonedx-json="$OUT/sbom.cdx.json"
+
+      - name: OSV-Scanner
+        continue-on-error: true
+        run: osv-scanner scan source -r . --format sarif --output-file "$OUT/osv.sarif" || true
+
+      - name: Grype (sur le SBOM)
+        continue-on-error: true
+        run: grype "sbom:$OUT/sbom.cdx.json" -o sarif --file "$OUT/grype.sarif"
+
+      - name: Trivy (dépendances et configuration)
+        continue-on-error: true
+        run: trivy fs --scanners vuln,misconfig --skip-dirs .git --format sarif --output "$OUT/trivy.sarif" .
+
+      - name: Semgrep CE
+        continue-on-error: true
+        run: semgrep scan --config p/default --metrics off --sarif --output "$OUT/semgrep.sarif" --quiet .
+
+      - name: gitleaks
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          opts=()
+          if [ -n "$BASE_SHA" ]; then opts=(--log-opts "$BASE_SHA..HEAD"); fi
+          gitleaks git . "${opts[@]}" --redact --no-banner --exit-code 0 \
+            --report-format sarif --report-path "$OUT/gitleaks.sarif"
+
+      - name: Résumé
+        id: report
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - "$OUT" <<'PY'
+          """Résume les fichiers SARIF d'un scan : tableau pour le résumé du job et corps de l'issue de rapport."""
+          import json, os, sys
+          from pathlib import Path
+
+          TOOLS = [
+              ("osv", "OSV-Scanner", "dépendances vulnérables"),
+              ("grype", "Grype (SBOM Syft)", "dépendances vulnérables"),
+              ("trivy", "Trivy", "dépendances, Dockerfile, IaC"),
+              ("semgrep", "Semgrep CE", "code (SAST)"),
+              ("gitleaks", "gitleaks", "secrets dans l'historique Git"),
+              ("scorecard", "OpenSSF Scorecard", "bonnes pratiques du dépôt"),
+          ]
+          LEVELS = ("error", "warning", "note")
+
+          def load(path):
+              try:
+                  return json.loads(Path(path).read_text())
+              except (OSError, ValueError):
+                  return None
+
+          def results(doc):
+              out = []
+              for run in (doc or {}).get("runs", []):
+                  rules = {}
+                  for r in run.get("tool", {}).get("driver", {}).get("rules", []) or []:
+                      rules[r.get("id")] = r
+                  for res in run.get("results", []) or []:
+                      level = res.get("level")
+                      rule = rules.get(res.get("ruleId"), {})
+                      if not level:
+                          level = rule.get("defaultConfiguration", {}).get("level", "warning")
+                      loc = ""
+                      locs = res.get("locations") or []
+                      if locs:
+                          pl = locs[0].get("physicalLocation", {})
+                          loc = pl.get("artifactLocation", {}).get("uri", "")
+                          line = pl.get("region", {}).get("startLine")
+                          if line:
+                              loc += f":{line}"
+                      msg = (res.get("message", {}).get("text") or "").strip().splitlines()
+                      out.append({"level": level, "rule": res.get("ruleId", "?"), "loc": loc, "msg": msg[0][:160] if msg else ""})
+              return out
+
+          def main():
+              d = Path(sys.argv[1])
+              run_url = os.environ.get("RUN_URL", "")
+              rows, details, total_err, total = [], [], 0, 0
+              counts = {}
+              for key, name, what in TOOLS:
+                  doc = load(d / f"{key}.sarif")
+                  if doc is None:
+                      rows.append(f"| {name} | {what} | non lancé ou en échec | | |")
+                      continue
+                  res = results(doc)
+                  c = {lv: sum(1 for r in res if r["level"] == lv) for lv in LEVELS}
+                  counts[key] = c
+                  if key != "scorecard":
+                      total_err += c["error"]
+                      total += len(res)
+                  rows.append(f"| {name} | {what} | {c['error']} | {c['warning']} | {c['note']} |")
+                  if res and key != "scorecard":
+                      res.sort(key=lambda r: LEVELS.index(r["level"]) if r["level"] in LEVELS else 9)
+                      lines = [f"- `{r['level']}` **{r['rule']}** {('— `' + r['loc'] + '`') if r['loc'] else ''} {r['msg']}" for r in res[:40]]
+                      more = f"\n- … et {len(res) - 40} autres (voir les artefacts du run)" if len(res) > 40 else ""
+                      details.append(f"<details><summary>{name} : {len(res)} résultat(s)</summary>\n\n" + "\n".join(lines) + more + "\n\n</details>")
+              table = "| Outil | Analyse | Erreurs | Avertissements | Notes |\n|---|---|---|---|---|\n" + "\n".join(rows)
+              body = (
+                  "<!-- security-report -->\n"
+                  "## 🔐 Rapport de sécurité automatique\n\n"
+                  f"Dernier scan : {run_url}\n\n{table}\n\n" + "\n\n".join(details) +
+                  "\n\nRésultats complets (SARIF et SBOM CycloneDX) dans les artefacts du run. "
+                  "Les correctifs de dépendances arrivent par Dependabot (sécurité) et Renovate (mises à jour)."
+              )
+              (d / "summary.md").write_text(table + "\n")
+              (d / "issue.md").write_text(body)
+              gh_out = os.environ.get("GITHUB_OUTPUT")
+              if gh_out:
+                  with open(gh_out, "a") as f:
+                      f.write(f"total={total}\nerrors={total_err}\n")
+                      f.write(f"gitleaks={sum(counts.get('gitleaks', {}).values())}\n")
+
+          main()
+          PY
+          cat "$OUT/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Artefacts (SARIF + SBOM)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-results
+          path: ${{ env.OUT }}
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Envoyer les SARIF dans l'onglet Security (dépôts publics)
+        if: github.event.repository.visibility == 'public'
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ env.OUT }}
+          category: security-scan
+
+      - name: Mettre à jour l'issue « Rapport de sécurité »
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOTAL: ${{ steps.report.outputs.total }}
+        run: |
+          gh label create security-report --color B60205 --description "Rapport automatique des scanners" 2>/dev/null || true
+          num=$(gh issue list --label security-report --state all --limit 1 --json number --jq '.[0].number // empty')
+          if [ -z "$num" ]; then
+            [ "${TOTAL:-0}" = 0 ] && exit 0
+            gh issue create --title "🔐 Rapport de sécurité automatique" --label security-report --body-file "$OUT/issue.md"
+          else
+            gh issue edit "$num" --body-file "$OUT/issue.md"
+            if [ "${TOTAL:-0}" = 0 ]; then gh issue close "$num" --reason completed 2>/dev/null || true
+            else gh issue reopen "$num" 2>/dev/null || true; fi
+          fi
+
+      - name: Bloquer la PR si un secret est trouvé
+        if: github.event_name == 'pull_request' && inputs.fail-on-secrets && steps.report.outputs.gitleaks != '0'
+        run: |
+          echo "::error::gitleaks a trouvé un secret dans les commits de cette PR (voir l'artefact security-results)."
+          exit 1
+
+  scorecard:
+    name: OpenSSF Scorecard
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: scorecard.sarif
+          results_format: sarif
+          publish_results: ${{ github.event.repository.visibility == 'public' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scorecard
+          path: scorecard.sarif
+          retention-days: 30
+      - if: github.event.repository.visibility == 'public'
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: scorecard.sarif
+          category: scorecard
