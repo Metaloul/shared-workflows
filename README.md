@@ -1,6 +1,26 @@
-# security-workflows
+# shared-workflows
 
-Workflow de sécurité partagé par les dépôts Metaloul.
+Workflows partagés par les dépôts Metaloul :
+
+- `security.yml` : scans de sécurité, et tri des résultats par Claude chaque semaine ;
+- `claude.yml` : automatisations Claude Code (`@claude`, issue → PR, review des PR, retours de review).
+
+## claude.yml
+
+| Déclencheur | Ce que fait Claude |
+|---|---|
+| `@claude` dans une issue, un commentaire, une review ou un commentaire de ligne (accès en écriture requis) | répond, ou implémente et ouvre une PR |
+| issue ouverte par Metaloul (sans label `autopilot:skip`) | plan relu par un sous-agent, implémentation, PR `claude/issue-N-…` |
+| PR ouverte (hors `claude/*`), y compris Dependabot et Renovate | review : commentaires de ligne et synthèse, sans rien modifier |
+| review « Request changes » de Metaloul sur une PR `claude/*` | applique les retours et pousse |
+
+Quand Claude a besoin d'une réponse, il poste un commentaire `<!-- claude-question -->` avec un formulaire JSON et le label
+`claude:question` ; le bot Discord l'envoie en MP et republie la réponse en `@claude … <!-- claude-answer -->`.
+
+Secret requis dans chaque dépôt : `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`), aussi en secret Dependabot pour
+la review des PR Dependabot.
+
+## security.yml
 
 ## Ce qu'il lance
 
@@ -36,7 +56,7 @@ permissions:
   contents: read
 jobs:
   security:
-    uses: Metaloul/security-workflows/.github/workflows/security.yml@main
+    uses: Metaloul/shared-workflows/.github/workflows/security.yml@main
     permissions:
       contents: read
       issues: write
